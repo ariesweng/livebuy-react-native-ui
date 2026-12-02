@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-02
+
+> **純 metadata 版號 bump，零內容變動。** peer `livebuy-react-native` `^2.16.0` → `^2.17.0`（`check-ui-package-versions.sh` 要求精確對齊）。
+
 ## [1.19.0] - 2026-11-27
 
 > **view-model，minor，無 BREAKING、公開 API 不變。** peer `livebuy-react-native` `^2.15.1` → `^2.16.0`（`check-ui-package-versions.sh` 要求精確對齊）。
