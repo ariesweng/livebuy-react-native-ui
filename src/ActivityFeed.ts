@@ -120,7 +120,7 @@ export interface ChatFeedItem {
   readonly userName?: string;
   // chat-message-taxonomy ⑤ — 群組① 真正的聊天的角色 metadata（parity iOS `LBFeedItem`）。
   /**
-   * 主播留言 / 主播回覆（`kind == host` / `host_reply` / `ai_reply`）。`false` for viewer
+   * 主播留言 / 主播回覆 / 歡迎訊息（`kind == host` / `host_reply` / `ai_reply` / `greeting`，直播與回放皆同）。`false` for viewer
    * (`comment`) messages. 供 reference-ui 依**版型**畫「主播」標 + accent 氣泡（非以顏色區分）。
    * 預設 `false` 使既有觀眾列 byte-identical。
    */
@@ -128,10 +128,17 @@ export interface ChatFeedItem {
   /** AI 自動回覆（`kind == ai_reply`）。`true` 在主播回覆版型上加「AI」標。預設 `false`。 */
   readonly isAI?: boolean;
   /**
-   * 主播回覆 / AI 回覆的**被回覆引用內容**（backend `LBPushMsg.reply`），為獨立字串（NOT split
+   * 主播回覆 / AI 回覆 / 歡迎訊息的**被回覆引用內容**（原生組好的 `composed_reply`，缺時退回 `reply`），為獨立字串（NOT split
    * from `text`）。`undefined` → 無引用框。後端無「引用者名稱」欄，故只帶引用文字。預設 `undefined`。
    */
   readonly replyText?: string;
+  /**
+   * 留言 id（sdk-comment-moderation-rn-template）。**只有一般觀眾留言**（push / 回放 `kind === 'comment'`）才帶；
+   * 主播 / AI / 歡迎 / 活動 / 系統列與舊後端缺 id 的留言為 `undefined`。供留言檢舉 / 封鎖與 `removed` 清畫面。
+   */
+  readonly commentId?: string;
+  /** 作者鍵（不透明字串；sdk-comment-moderation-rn-template）。缺值（自動留言 / 舊後端）為 `undefined`。 */
+  readonly author?: string;
 }
 
 /**
@@ -224,6 +231,24 @@ export function trimmedByType(
 }
 
 /**
+ * PURE：過濾掉 `commentId` 或 `author` 相符的聊天列，保留其餘順序（sdk-comment-moderation-rn-template，
+ * parity iOS `removingChat` / Android `removingChat`）。兩個集合皆空 → 原封回傳（複製新陣列）。
+ */
+export function removingChat(
+  items: readonly FeedItem[],
+  commentIds: ReadonlySet<string>,
+  authors: ReadonlySet<string>,
+): FeedItem[] {
+  if (commentIds.size === 0 && authors.size === 0) return items.slice();
+  return items.filter((it) => {
+    if (it.kind !== 'chat') return true;
+    if (it.commentId !== undefined && commentIds.has(it.commentId)) return false;
+    if (it.author !== undefined && authors.has(it.author)) return false;
+    return true;
+  });
+}
+
+/**
  * Ordered merged feed of activity + chat rows (newest at tail), tail-retained
  * to {@link DEFAULT_FEED_TAIL_RETAIN}. Pure data model — holds no pixels.
  *
@@ -302,12 +327,35 @@ export class MergedActivityFeed {
     isHost = false,
     replyText?: string,
     isAI = false,
+    commentId?: string,
+    author?: string,
   ): void {
     const trimmed = typeof name === 'string' ? name.trim() : '';
     const userName = trimmed.length > 0 ? trimmed : undefined;
     const trimmedReply = typeof replyText === 'string' ? replyText.trim() : '';
     const reply = trimmedReply.length > 0 ? trimmedReply : undefined;
-    this.push({ kind: 'chat', text, userName, isHost, isAI, replyText: reply });
+    this.push({
+      kind: 'chat',
+      text,
+      userName,
+      isHost,
+      isAI,
+      replyText: reply,
+      ...(commentId !== undefined ? { commentId } : {}),
+      ...(author !== undefined ? { author } : {}),
+    });
+  }
+
+  /**
+   * 依留言 id / 作者鍵移除聊天列（`removed` 輪詢結果、封鎖後清畫面；sdk-comment-moderation-rn-template）。
+   * 只動 `kind === 'chat'` 的列；**冪等**——沒有相符項目（重複的 `removed`、項目早已被保留上限擠掉）
+   * 完全不動並回傳 `false`，呼叫端據此決定要不要發變更通知。回傳是否有列被移除。
+   */
+  removeChat(commentIds: ReadonlySet<string>, authors: ReadonlySet<string>): boolean {
+    const kept = removingChat(this.buffer, commentIds, authors);
+    if (kept.length === this.buffer.length) return false;
+    this.buffer.splice(0, this.buffer.length, ...kept);
+    return true;
   }
 
   /**

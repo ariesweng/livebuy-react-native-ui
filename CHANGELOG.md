@@ -13,6 +13,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-16
+
+> **view-model，minor，無 BREAKING（只新增公開 API）。** peer `livebuy-react-native` `^2.17.0` → `^2.18.0`（`check-ui-package-versions.sh` 要求精確對齊）。
+> 條款同意持久化與自己的留言排除需要 core `2.18.0`＋原生 `4.36.0`；搭配舊原生模組時降級為記憶體實作／視為非自己，不崩潰。
+> **驗證範圍**：`tsc --noEmit`、`npx jest` 通過（來源 change 經獨立驗收）。**未經模擬器與真機實測。**
+
+### Added
+
+- **留言檢舉與封鎖 view-model**（`sdk-comment-moderation-rn-template`）：`template.moderation`（`DefaultModeration`）提供入口旗標、長按選單 → 檢舉／封鎖流程狀態機、
+  條款同意攔截、封鎖名單與操作結果（`reported`／`blocked(name)`／`unblocked`／`rateLimited`／`failed`，只回型別、不含文案）。
+  `ChatFeedItem` 新增選用 `commentId`／`author`；新增 `MergedActivityFeed.removeChat`；`removed` 與本 session 已封鎖的作者會從 feed 濾掉。
+  新增選用注入點 `moderationService`／`moderationTermsStore`／`moderationConfigProvider`（`attachPlayerTemplate` 同名轉送）。
+- **條款同意預設改為裝置層級保留**（`moderation-terms-persistence-rn-template`）：預設 store 由記憶體改為 `NativeModerationTermsStore`
+  （讀寫 core 的 `getModerationTermsAccepted`／`setModerationTermsAccepted`）；舊原生模組缺方法或失敗時降級為記憶體。host 注入的 store 一律優先，
+  `InMemoryModerationTermsStore` 保留匯出。新匯出 `NativeModerationTermsStore`、`ModerationTermsCore`。
+- **自己的留言不可長按**（`comment-moderation-own-comment-rn-template`）：`canOpenActions` 疊加非同步探測結果快取（`OwnAuthorCache`，經 core `isOwnAuthorKey`），
+  未命中或失敗保守視為非自己；`VIDEO_COMMENT` 後重查、`logged_out` 清空。新匯出型別 `OwnAuthorProbe`；`attachPlayerTemplate` 多兩個選用 options。
+  已知限制：首次長按可能早於探測完成、app 冷啟動前送出的舊留言比對不到、快取有上限。
+
+### Changed
+
+- **歡迎訊息 `greeting` 改用主播回覆版型**（`chat-greeting-ai-reply-rn-template`）：直播與回放的 `greeting` 顯示直播主名＋引用、不加 AI 標；
+  回放的 `ai_reply` 帶 AI 標與引用。新增共用純函式 `chatRole(kind, reply)`；`replayChatRow` 回傳型別改為 `ChatRole`（只多一個選用的 `isAI`，既有欄位不變）。
+
 ## [1.20.0] - 2026-12-02
 
 > **純 metadata 版號 bump，零內容變動。** peer `livebuy-react-native` `^2.16.0` → `^2.17.0`（`check-ui-package-versions.sh` 要求精確對齊）。

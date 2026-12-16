@@ -18,7 +18,9 @@ import type {
   LBWinner,
   LBProduct,
   LBReplayChatComment,
+  LBModerationConfig,
 } from 'livebuy-react-native';
+import type { ModerationService, ModerationTermsStore, OwnAuthorProbe } from './Moderation';
 
 // MARK: - livebuy-ui-event-wiring-template — RN attach wiring (design D3)
 //
@@ -111,6 +113,10 @@ const ROUTED = {
   BID_WON: 'BID_WON',
   // keyword-bid-result-toast-rn-template — 聊天關鍵字下標結果 → template.bidOutcome（與按鈕下標相同提示）。
   BID_PLACE_RESULT: 'BID_PLACE_RESULT',
+  // sdk-comment-moderation-rn-template — config 刷新 → 更新 moderation 入口旗標（template.moderation）。
+  SDK_CONFIG_REFRESHED: 'SDK_CONFIG_REFRESHED',
+  // comment-moderation-own-comment-rn-template — 自己送出留言成功（原生 core 已記下作者鍵）→ 重查自己的作者鍵。
+  VIDEO_COMMENT: 'VIDEO_COMMENT',
 } as const;
 
 /**
@@ -301,6 +307,21 @@ export interface AttachPlayerTemplateOptions {
    */
   bidRequester?: BidRequester;
   bidConfirmRequester?: BidConfirmRequester;
+  /**
+   * sdk-comment-moderation-rn-template — 留言檢舉 / 封鎖的 core 呼叫縫、條款同意紀錄與 config provider。
+   * template 自己已預設接 lazy-required `LivebuySDK` 的四個動作 / `NativeModerationTermsStore`（條款同意讀寫 core
+   * 裝置層級 API，重啟後保留；原生缺方法時降級為記憶體）/ 建構時 `sdkConfig`；這三個欄位是 host / 測試覆寫用的純轉送
+   * （parity `bidRequester`），注入的 `moderationTermsStore` 優先。
+   */
+  moderationService?: ModerationService;
+  moderationTermsStore?: ModerationTermsStore;
+  moderationConfigProvider?: () => LBModerationConfig | undefined;
+  /**
+   * comment-moderation-own-comment-rn-template — 「自己的留言不可長按」的判斷縫。template 自己已預設對 core
+   * `LivebuySDK.isOwnAuthorKey` 做非同步探測並快取；這兩個欄位是 host / 測試覆寫用的純轉送。
+   */
+  isOwnAuthor?: (author: string | undefined) => boolean;
+  ownAuthorProbe?: OwnAuthorProbe;
   /**
    * product-sheet-stack-template / view-cart-event-rn-template — cart CTA
    * 「開啟購物車」passthrough. The template does NOT own the checkout page; the
@@ -743,6 +764,7 @@ function routeEvent(template: DefaultPlayerTemplate, event: LBSdkEvent): void {
             price?: unknown;
             kind?: unknown;
             id?: unknown;
+            author?: unknown;
           };
           // chat-composed-text-rn-template — text / name / reply 改讀原生 core 組好的 composed_*，缺 / 非字串
           // 時退回 text / name / reply（composedOr）。判型（kind / color / eid / ek / at / ct / p）仍看原始欄位。
@@ -769,6 +791,8 @@ function routeEvent(template: DefaultPlayerTemplate, event: LBSdkEvent): void {
               kind: typeof r.kind === 'string' ? r.kind : undefined,
               reply: composedOr(row, 'reply'),
               id: typeof r.id === 'string' ? r.id : undefined,
+              // sdk-comment-moderation-rn-template — 作者鍵（核心 pollReceivedEventParams 透傳；缺 → undefined）。
+              author: typeof r.author === 'string' ? r.author : undefined,
             });
           }
         }
@@ -778,6 +802,16 @@ function routeEvent(template: DefaultPlayerTemplate, event: LBSdkEvent): void {
       if (params.live_end === 1) template.handleLiveEnd();
       break;
     }
+    case ROUTED.SDK_CONFIG_REFRESHED:
+      // sdk-comment-moderation-rn-template — config 背景刷新 / `refreshConfig()` 成功：更新 moderation 入口旗標。
+      // 通知型事件，host 自己的 listener 照常收到。
+      template.handleSdkConfigRefreshed(params);
+      break;
+    case ROUTED.VIDEO_COMMENT:
+      // comment-moderation-own-comment-rn-template — 通知型事件（原生在送出成功、作者鍵已記錄後 dispatch）；
+      // host 自己的 listener 照常收到。
+      template.handleVideoComment();
+      break;
     case ROUTED.VIDEO_STATE_CHANGE: {
       const state = typeof params.state === 'string' ? params.state : '';
       template.handlePlayerStateChange(state);
@@ -937,6 +971,11 @@ export function attachPlayerTemplate(
       hostOwnsCart: options.hostOwnsCart,
       bidRequester: options.bidRequester,
       bidConfirmRequester: options.bidConfirmRequester,
+      moderationService: options.moderationService,
+      moderationTermsStore: options.moderationTermsStore,
+      moderationConfigProvider: options.moderationConfigProvider,
+      isOwnAuthor: options.isOwnAuthor,
+      ownAuthorProbe: options.ownAuthorProbe,
       onOpenCart: options.onOpenCart,
       loadVideo: options.loadVideo,
       requestTogglePlayPause: options.requestTogglePlayPause,

@@ -44,6 +44,7 @@ export {
   MergedActivityFeed,
   DEFAULT_FEED_TAIL_RETAIN,
 } from './ActivityFeed';
+export { removingChat } from './ActivityFeed';
 export type {
   ActivityFeedItem,
   ChatFeedItem,
@@ -189,3 +190,31 @@ export type {
   LBBidRequest,
   LBBidWonItem,
 } from './LiveBid';
+
+// sdk-comment-moderation-rn-template — 留言檢舉 / 封鎖 view-model（zero-pixel；Apple Guideline 1.2）。
+export {
+  DefaultModeration,
+  InMemoryModerationTermsStore,
+  NativeModerationTermsStore,
+  defaultModerationService,
+  reduceModeration,
+  moderationOutcomeForError,
+  moderationBackendErrorCode,
+  isReportableMessage,
+  isReportableFeedItem,
+  moderationIdentity,
+  normalizedModerationNote,
+} from './Moderation';
+export type {
+  DefaultModerationDeps,
+  LBBlockListState,
+  LBModerationEvent,
+  LBModerationOutcome,
+  LBModerationPendingAction,
+  LBModerationState,
+  LBModerationTarget,
+  ModerationService,
+  ModerationTermsCore,
+  ModerationTermsStore,
+  OwnAuthorProbe,
+} from './Moderation';

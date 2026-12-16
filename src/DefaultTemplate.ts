@@ -6,6 +6,7 @@ import type {
   LBProduct,
   LBActiveEvent,
   LBReplayChatComment,
+  LBModerationConfig,
 } from 'livebuy-react-native';
 // url-open-host-routing-template-rn — the URL-open verdict (core `url-open-policy-rn`).
 // Imported through the PACKAGE-SCOPED DEEP PATH on purpose (measured, see design.md D-B):
@@ -17,10 +18,20 @@ import type {
 // `livebuy-react-native` is a peer dependency and ships `src/` in its `files`, so this path
 // resolves both in-repo and from the published tarball.
 import { LBURLOpenPolicy } from 'livebuy-react-native/src/LBURLOpenPolicy';
+// sdk-comment-moderation-rn-template — `extensions.moderation` → typed moderation（純函式，無 react-native 相依，
+// 故可走同一條 package-scoped deep path；`SDKConfig.ts` 只有型別與純函式）。
+import { parseModerationConfig } from 'livebuy-react-native/src/SDKConfig';
 import { ConfigMerger } from './ConfigMerger';
 import type { LBUIOptions } from './LBUIOptions';
-import { ActivityTier, MergedActivityFeed, PRODUCT_PUSH_COLOR } from './ActivityFeed';
+import { ActivityTier, MergedActivityFeed, PRODUCT_PUSH_COLOR, type FeedItem } from './ActivityFeed';
 import { VideoFeedSnapshotCache } from './VideoFeedSnapshotCache';
+import {
+  DefaultModeration,
+  moderationIdentity,
+  type ModerationService,
+  type ModerationTermsStore,
+  type OwnAuthorProbe,
+} from './Moderation';
 import { PlayerErrorStateModel, type PlayerErrorState } from './ErrorState';
 import {
   DefaultStartScreenState,
@@ -509,32 +520,67 @@ export function replayChatReconcile(incomingCount: number, appendedCount: number
 }
 
 /**
- * 把回放歷史 `LBReplayChatComment` 映射成 chat feed row 的角色 metadata。
+ * 聊天列角色 metadata（`isHost` / `replyText` / `isAI`）。直播 push 與回放留言共用，供 reference-ui 依版型
+ * （主播標 / 引用列 / AI 標）區分。
+ */
+export interface ChatRole {
+  readonly isHost: boolean;
+  /** 引用列文字；無引用時省略（不帶空字串）。 */
+  readonly replyText?: string;
+  /** AI 回覆（`kind == 'ai_reply'`）才帶 `true`；其餘省略（= false），既有回傳形狀不變。 */
+  readonly isAI?: boolean;
+}
+
+/**
+ * chat-greeting-ai-reply-rn-template — 依原生已判好的 `kind` 字串決定聊天列角色。直播 {@link
+ * DefaultPlayerTemplate.handlePush} 與回放 {@link replayChatRow}（`kind !== ''` 時）共用這個唯一判定點，
+ * parity iOS `chatRole(kind:composedReply:)`：
+ * - `'host'` → 主播留言（`isHost=true`，不帶引用，即使 `reply` 有值）
+ * - `'host_reply'` / `'greeting'`（歡迎訊息，同主播回覆版型、不加 AI 標）→ `isHost=true`，`reply` 非空時帶 `replyText`
+ * - `'ai_reply'` → `isHost=true`，`reply` 非空時帶 `replyText`，`isAI=true`
+ * - 其餘（含 `'comment'`、未知值）→ 觀眾留言（`isHost=false`）
+ *
+ * `reply` 由呼叫端傳入原生組好的 `composed_reply`（缺時退回 `reply`）。名字不在這裡處理——AI 名稱
+ * （`ai_name` 優先）與 greeting 的直播主名都由原生 `composed_name` 決定。Pure / testable。
+ */
+export function chatRole(kind: string, reply: string | undefined): ChatRole {
+  const quoted = typeof reply === 'string' && reply.length > 0 ? reply : undefined;
+  switch (kind) {
+    case 'host':
+      return { isHost: true };
+    case 'host_reply':
+    case 'greeting':
+      return quoted !== undefined ? { isHost: true, replyText: quoted } : { isHost: true };
+    case 'ai_reply':
+      return quoted !== undefined ? { isHost: true, replyText: quoted, isAI: true } : { isHost: true, isAI: true };
+    default:
+      return { isHost: false };
+  }
+}
+
+/**
+ * 把回放歷史 `LBReplayChatComment` 映射成 chat feed row 的角色 metadata（含 `isAI`）。
  *
  * **`kind` 優先**（`fix-rn-comment-kind-wire-priority-core` 已把原生 `LBComment.kind`
- * ——`LBMessageKind.rawValue`，例如 `"host"` / `"host_reply"` / `"comment"`——透傳到
- * `LivebuyEvents.ts` `LBReplayChatComment.kind`，parity iOS/Android/Flutter 原生已解析完成的
- * 分類結果，非原始 wire 字串）：`kind !== ''` 時直接依其值判型——`"host"` → 主播留言
- * （`isHost=true`，無引用，即使 `reply` 有值也不帶出）；`"host_reply"` → 主播回覆
- * （`isHost=true`，`replyText=reply`）；其餘值（含 `"comment"`）→ 觀眾留言（`isHost=false`）。
+ * ——`LBMessageKind.rawValue`，例如 `"host"` / `"host_reply"` / `"ai_reply"` / `"greeting"` / `"comment"`——透傳到
+ * `LivebuyEvents.ts` `LBReplayChatComment.kind`，是原生已解析完成的分類結果，非原始 wire 字串）：`kind !== ''`
+ * 時交給 {@link chatRole}，與直播 push 同一套規則。後端回放 `/sdk/video/comments` 現在也會送 `ai_reply`
+ * （AI 回覆）與 `greeting`（歡迎訊息），所以回放的 AI 回覆同樣帶 AI 標與引用列、歡迎訊息同主播回覆版型
+ * （chat-greeting-ai-reply-rn-template；先前「回放沒有 AI 回覆、`isAI` 一律 false」的假設已不成立）。
  *
  * 僅當 `kind === ''`（原生尚未帶這個欄位，版本落差，例如搭配尚未更新此橋接的舊版原生 binary）
  * 才 fallback 到舊有的 `name`/`reply` 推導：`name` 非空 → 觀眾留言（`isHost=false`）；`name`
  * 空 + `reply` 非空 → 主播回覆（`isHost=true`，帶引用）；其餘 → 主播留言（`isHost=true`，無
- * 引用）。**這個 fallback 推導方向與真實後端資料相反**（主播列 `name` 實際上是非空的真實主播
- * 暱稱，`name` 為空字串才代表主播留言）——單靠它會把所有主播留言誤判成觀眾留言，這正是
- * `fix-rn-comment-kind-wire-priority-template` 要修正的 bug；`kind` 優先後不再受此影響，
+ * 引用）；fallback 一律不帶 `isAI`（= false）。**這個 fallback 推導方向與真實後端資料相反**（主播列 `name` 實際上
+ * 是非空的真實主播暱稱）——單靠它會把主播留言誤判成觀眾留言，這正是
+ * `fix-rn-comment-kind-wire-priority-template` 修正的 bug；`kind` 優先後不再受此影響，
  * fallback 僅在缺省時才動用，維持既有 by-value 行為不變。判定不 trim，直接比對 wire 原始字串
  * 長度（`appendChat` 之後才對 `name`/`replyText` 做 trim + 正規化，這裡不重複做）。Pure / testable。
  */
-export function replayChatRow(comment: LBReplayChatComment): { isHost: boolean; replyText?: string } {
+export function replayChatRow(comment: LBReplayChatComment): ChatRole {
   // chat-composed-text-rn-template — 判型仍看原始 `kind` / `name` / `reply`；只有帶出的引用文字改用原生
   // 組好的 `composed_reply`（缺 / 非字串退回 `reply`）。
-  if (comment.kind !== '') {
-    if (comment.kind === 'host') return { isHost: true };
-    if (comment.kind === 'host_reply') return { isHost: true, replyText: composedOr(comment, 'reply') };
-    return { isHost: false };
-  }
+  if (comment.kind !== '') return chatRole(comment.kind, composedOr(comment, 'reply'));
   if (comment.name.length > 0) return { isHost: false };
   if (comment.reply.length > 0) return { isHost: true, replyText: composedOr(comment, 'reply') };
   return { isHost: true };
@@ -553,6 +599,28 @@ export function composedOr(row: unknown, key: 'text' | 'name' | 'reply'): string
   if (typeof composed === 'string') return composed;
   const raw = r[key];
   return typeof raw === 'string' ? raw : undefined;
+}
+
+/** PURE：feed 列的作者鍵（只有聊天列可能帶）。 */
+function authorOf(item: FeedItem): string | undefined {
+  return item.kind === 'chat' ? item.author : undefined;
+}
+
+/**
+ * PURE：config 快照 → moderation config。優先用已衍生的 `moderation`（`getSdkConfig()` 的回傳），否則自
+ * `extensions.moderation` 衍生（事件 payload / 原生快照原樣帶 `extensions`）。缺 → `undefined`（入口關閉）。
+ */
+export function moderationConfigOf(config: SDKConfig | null | undefined): LBModerationConfig | undefined {
+  if (config == null) return undefined;
+  return config.moderation ?? parseModerationConfig(config.extensions?.moderation);
+}
+
+/** PURE：`poll.removed` → 留言 id 集合；非陣列 / 非字串元素 / 空字串略過。 */
+export function removedIdsOf(raw: unknown): Set<string> {
+  const out = new Set<string>();
+  if (!Array.isArray(raw)) return out;
+  for (const v of raw) if (typeof v === 'string' && v.length > 0) out.add(v);
+  return out;
 }
 
 export class DefaultPlayerTemplate {
@@ -842,6 +910,14 @@ export class DefaultPlayerTemplate {
    * {@link confirmBidWin} / {@link dismissBidWon}。
    */
   readonly bidWon = new DefaultBidWon();
+  /**
+   * 留言檢舉 / 封鎖（sdk-comment-moderation-rn-template，parity iOS / Android `template.moderation`）：長按選單 /
+   * 檢舉理由 / 條款同意 / 封鎖名單狀態機。入口只在 `moderation.isModerationEnabled`
+   * （`sdkConfig.moderation?.enabled === true`）時存在。Zero-pixel。
+   */
+  readonly moderation: DefaultModeration;
+  /** 目前生效的 moderation config（建構時取自 `sdkConfig`，`SDK_CONFIG_REFRESHED` 時更新）。 */
+  private moderationConfig: LBModerationConfig | undefined;
   /** Player-bound guest-rename action (host wires the player ref's rename exit). */
   private readonly guestNameEditAction?: () => void;
   /**
@@ -1166,6 +1242,29 @@ export class DefaultPlayerTemplate {
      * `LivebuySDK.confirmBidWin`（fire-and-forget）；測試注入 fake。
      */
     bidConfirmRequester?: BidConfirmRequester;
+    /**
+     * sdk-comment-moderation-rn-template — 留言檢舉 / 封鎖的 core 呼叫注入縫。預設 lazy-required
+     * `LivebuySDK.reportComment` / `blockUser` / `unblockUser` / `fetchBlockedUsers`；測試注入 fake。
+     */
+    moderationService?: ModerationService;
+    /**
+     * sdk-comment-moderation-rn-template — 條款同意紀錄（只存裝置）。預設為 `NativeModerationTermsStore`（讀寫 core
+     * `LivebuySDK.get/setModerationTermsAccepted`，重啟後保留；原生模組缺方法時降級為記憶體行為）；host 注入的 store 優先。
+     */
+    moderationTermsStore?: ModerationTermsStore;
+    /**
+     * sdk-comment-moderation-rn-template — 讀「當下」moderation config 的 provider。預設讀本 template 持有的
+     * config（建構時取 `sdkConfig.moderation` 或由 `sdkConfig.extensions.moderation` 衍生，之後隨
+     * `SDK_CONFIG_REFRESHED` 更新）。
+     */
+    moderationConfigProvider?: () => LBModerationConfig | undefined;
+    /**
+     * comment-moderation-own-comment-rn-template — 同步判斷作者鍵是不是自己的。預設讀 view-model 對 core
+     * `LivebuySDK.isOwnAuthorKey` 的探測快取（未命中視為非自己）；測試注入 fake。
+     */
+    isOwnAuthor?: (author: string | undefined) => boolean;
+    /** comment-moderation-own-comment-rn-template — 非同步探測，預設 core `LivebuySDK.isOwnAuthorKey`；測試注入 fake。 */
+    ownAuthorProbe?: OwnAuthorProbe;
   }) {
     this.effectiveConfig = new EffectiveConfig(params.sdkConfig, params.hostOptions);
     this.onDismiss = params.onDismiss;
@@ -1210,8 +1309,58 @@ export class DefaultPlayerTemplate {
     // live-bid-rn-template — wire the bid / bid-confirm requesters (default = lazy-required core).
     this.bidRequester = params.bidRequester ?? defaultBidRequester;
     this.bidConfirmRequester = params.bidConfirmRequester ?? defaultBidConfirmRequester;
+    this.moderationConfig = moderationConfigOf(params.sdkConfig);
+    this.moderation = this.buildModeration(params);
     // #3 — surface backend layout keys this template version doesn't recognise.
     logUnknownLayoutKeys('player', params.sdkConfig.layout?.player, KNOWN_PLAYER_LAYOUT_KEYS);
+  }
+
+  /** 組 moderation view-model 並把 videoId / shopId / 清畫面 / 變更通知接到本 template。 */
+  private buildModeration(params: {
+    moderationService?: ModerationService;
+    moderationTermsStore?: ModerationTermsStore;
+    moderationConfigProvider?: () => LBModerationConfig | undefined;
+    isOwnAuthor?: (author: string | undefined) => boolean;
+    ownAuthorProbe?: OwnAuthorProbe;
+  }): DefaultModeration {
+    const moderation = new DefaultModeration({
+      service: params.moderationService,
+      termsStore: params.moderationTermsStore,
+      configProvider: params.moderationConfigProvider ?? (() => this.moderationConfig),
+      isOwnAuthor: params.isOwnAuthor,
+      ownAuthorProbe: params.ownAuthorProbe,
+    });
+    moderation.videoIdProvider = () => this.currentVideoIdValue ?? '';
+    moderation.shopIdProvider = () => this.currentChannelShopId;
+    moderation.removeFromFeed = (authors, commentIds) => {
+      if (this.feed.removeChat(commentIds, authors)) this.notifyChange();
+    };
+    moderation.onMutation = () => this.notifyChange();
+    return moderation;
+  }
+
+  /**
+   * SDK_CONFIG_REFRESHED（背景刷新 / `refreshConfig()` 成功）— 以 `params.current` 更新 moderation config，
+   * 使入口旗標（⋯ 鈕、長按）在商家設定改變後即時生效（iOS / Android 每次讀取當下 config，RN 以事件餵入）。
+   * `current` 缺 / 非物件 → 忽略。內容有變才 `notifyChange()`（diff-then-notify）。
+   */
+  handleSdkConfigRefreshed(params: Record<string, unknown>): void {
+    const current = params?.current;
+    if (current === null || typeof current !== 'object') return;
+    const next = moderationConfigOf(current as SDKConfig);
+    if (JSON.stringify(next) === JSON.stringify(this.moderationConfig)) return;
+    this.moderationConfig = next;
+    // comment-moderation-own-comment-rn-template：入口剛啟用時，補探測畫面上已有的留言作者。
+    this.moderation.observeAuthors(this.feed.history.map(authorOf));
+    this.notifyChange();
+  }
+
+  /**
+   * VIDEO_COMMENT — 原生在「自己送出留言成功」後 dispatch（此時原生已記下作者鍵）。對 feed 內尚非自己的作者重查，
+   * 使剛送出的留言（與同一作者鍵的舊留言）不再可長按（comment-moderation-own-comment-rn-template）。
+   */
+  handleVideoComment(): void {
+    this.moderation.refreshOwnAuthors();
   }
 
   /**
@@ -1277,6 +1426,8 @@ export class DefaultPlayerTemplate {
     if (state === 'logged_in' && this.authGate.clearOnLogin()) changed = true;
     // template-clear-viewer-state-on-identity-change — a different viewer MUST NOT inherit the
     // previous viewer's wins / award code / bid wins; folded into the same single notification.
+    // comment-moderation-own-comment-rn-template — 登出 / clearUser()：原生已清空自己的作者鍵，探測快取一併清空。
+    if (state === 'logged_out') this.moderation.clearOwnAuthors();
     const transition = identityTransition(this.viewerIdentity, state, params.external_user_id);
     this.viewerIdentity = transition.next;
     if (transition.clearsViewerState && this.clearViewerStateForIdentityChange()) changed = true;
@@ -1483,11 +1634,15 @@ export class DefaultPlayerTemplate {
    * 派生由 `TemplateAttachment` 從同一 payload 的 user/rush/push/comments 桶分流。
    */
   handlePollReceived(poll: Record<string, unknown>): void {
+    let changed = false;
     const next = decodePinned(poll.top);
     if (!samePinned(this._pinnedMessage, next)) {
       this._pinnedMessage = next;
-      this.notifyChange();
+      changed = true;
     }
+    // sdk-comment-moderation-rn-template：`removed` 撤回清單（冪等，重複 / 已不在畫面的 id 不動、不通知）。
+    if (this.feed.removeChat(removedIdsOf(poll.removed), new Set())) changed = true;
+    if (changed) this.notifyChange();
   }
 
   /**
@@ -1576,14 +1731,22 @@ export class DefaultPlayerTemplate {
 
   /** 取 {@link replayChatRow} 角色，把單筆回放留言 append 進 {@link feed}（不通知）。 */
   private appendReplayComment(comment: LBReplayChatComment): void {
-    const { isHost, replyText } = replayChatRow(comment);
+    // sdk-comment-moderation-rn-template：本 session 已封鎖的作者不再被回放重建帶回來。
+    if (this.moderation.isAuthorBlocked(comment.author)) return;
+    const ident = moderationIdentity(comment.kind, comment.id, comment.author);
+    const { isHost, replyText, isAI } = replayChatRow(comment);
     // chat-composed-text-rn-template — 顯示文字 / 暱稱改用原生組好的 composed_*（缺時退回 text / name）。
+    // chat-greeting-ai-reply-rn-template — isAI 一併帶進 feed（回放 ai_reply 也有 AI 標）。
     this.feed.appendChat(
       composedOr(comment, 'text') ?? '',
       composedOr(comment, 'name'),
       isHost,
       replyText,
+      isAI === true,
+      ident.commentId,
+      ident.author,
     );
+    this.moderation.observeAuthor(ident.author);
   }
 
   /**
@@ -1630,7 +1793,7 @@ export class DefaultPlayerTemplate {
       // chat-message-taxonomy ⑤ — 已格式化開賣價（onsale 商品開賣卡現價，權威輸出欄，非上游 `p`）。
       price?: string;
       name?: string;
-      // chat-message-kind ⑤ — 判型 wire 字串（narrate/comment/host/host_reply/ai_reply/onsale/event；
+      // chat-message-kind ⑤ — 判型 wire 字串（narrate/comment/host/host_reply/ai_reply/greeting/onsale/event；
       // 未知直通 raw）。新核心一律送；舊核心缺 kind 時退回既有 color 反推（backward-compat）。
       kind?: string;
       // 主播 / AI 回覆的被回覆引用內容（backend `LBPushMsg.reply`），獨立字串。
@@ -1638,6 +1801,8 @@ export class DefaultPlayerTemplate {
       // rn-chat-push-id-dedupe-template — 後端穩定 push id（wire 既有欄位，`pollPushItem` 早已透傳），
       // 供本層以身分去重擋掉「後端在相鄰兩輪 poll 之間重送同一筆 push」造成的重複顯示。
       id?: string;
+      // sdk-comment-moderation-rn-template — 作者鍵（`kind === 'comment'` 才寫進 feed，供檢舉 / 封鎖清畫面）。
+      author?: string;
     },
   ): void {
     // rn-chat-push-id-dedupe-template — 身分去重 guard，NEVER 比對 text/name 等內容欄位。已見過的非空
@@ -1684,25 +1849,31 @@ export class DefaultPlayerTemplate {
             this.feed.appendChat(text, opts?.name, /* isHost */ true);
           }
           break;
-        case 'comment':
+        case 'comment': {
           // 一般用戶 / 訪客留言 → chat row 帶暱稱，isHost=false，不去重。
-          this.feed.appendChat(text, opts?.name);
+          // sdk-comment-moderation-rn-template：帶 commentId / author 供長按檢舉 / 封鎖；已封鎖作者直接略過
+          // （不 append、不通知）。
+          if (this.moderation.isAuthorBlocked(opts?.author)) return;
+          const ident = moderationIdentity('comment', opts?.id, opts?.author);
+          this.feed.appendChat(text, opts?.name, false, undefined, false, ident.commentId, ident.author);
+          this.moderation.observeAuthor(ident.author);
           break;
+        }
         case 'host':
         case 'host_reply':
         case 'ai_reply':
+        case 'greeting':
         case 'event': {
           // 主播訊息 / 活動結束：帶 event / promo metadata（`eid>0` / `ct` / `p`）→ DE-DUPED 系統通知；
           // 其餘主播留言 → chat row 帶暱稱 + 角色 metadata。維持既有去重語意。
+          // chat-greeting-ai-reply-rn-template — `greeting`（歡迎訊息）與 `host_reply` 同版型（主播＋引用、
+          // 不加 AI 標），同一個系統通知判定；角色 metadata 由 chatRole 統一產生（`event` 只在 eid 缺省時落到
+          // 這裡，維持既有「主播 chat、不帶引用」）。名字 = 原生組好的 composed_name（由 TemplateAttachment 傳入）。
           if (isSystemNoticePush(opts)) {
             this.feed.appendSystemNotice(text);
           } else {
-            const isAI = kind === 'ai_reply';
-            const isReply = kind === 'host_reply' || kind === 'ai_reply';
-            const reply = isReply && typeof opts?.reply === 'string' && opts.reply.length > 0
-              ? opts.reply
-              : undefined;
-            this.feed.appendChat(text, opts?.name, /* isHost */ true, reply, isAI);
+            const role = chatRole(kind === 'event' ? 'host' : kind, opts?.reply);
+            this.feed.appendChat(text, opts?.name, /* isHost */ true, role.replyText, role.isAI === true);
           }
           break;
         }
@@ -2501,6 +2672,9 @@ export class DefaultPlayerTemplate {
       const feedSnapshot = this.feedSnapshotCache.snapshot(videoId);
       if (feedSnapshot != null) {
         this.feed.restore(feedSnapshot.history);
+        // 快取快照可能含之後才被封鎖的作者（sdk-comment-moderation-rn-template）。
+        this.feed.removeChat(new Set(), this.moderation.blockedAmong(this.feed.history.map(authorOf)));
+        this.moderation.observeAuthors(this.feed.history.map(authorOf));
         this._seenPushIds = new Set(feedSnapshot.seenPushIds);
         this.hasIngestedBacklog = true;
         changed = true;
@@ -2757,6 +2931,9 @@ export class DefaultPlayerTemplate {
       this.feedSnapshotCache.save(this.currentVideoIdValue, this.feed.history, this._seenPushIds);
     }
     this.feed.clear();
+    // 檢舉 / 封鎖流程的目標留言屬於上一支影片 → 回 idle（封鎖作者集合是使用者層級，保留）。本方法結尾固定只發一次
+    // 通知，故這裡靜默重置（sdk-comment-moderation-rn-template）。
+    this.moderation.reset(false);
     // rn-replay-chat-history-reveal-template — 換片重置回放已揭露前綴游標，避免新影片（若也是
     // 回放）的第一次 CHAT_HISTORY_LOADED 因沿用舊影片的游標而誤判成前綴變短。
     this.replayChatAppendedCount = 0;
