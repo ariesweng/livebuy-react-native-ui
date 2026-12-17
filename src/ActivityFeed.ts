@@ -272,6 +272,12 @@ export class MergedActivityFeed {
   // are NEVER recorded / deduped (identical chat text from two users is legitimate).
   private readonly recentSignatures: string[] = [];
 
+  /**
+   * @internal 內容變動鉤子（append / removeChat 有移除 / clear / restore 之後呼叫）。template 用它在「聊天列進入 feed」
+   * 時判定提前條款（comment-moderation-adjustments-rn-template，parity iOS `onMutation`）。預設 no-op。
+   */
+  onMutation: () => void = () => {};
+
   constructor(
     tailRetain: number = DEFAULT_FEED_TAIL_RETAIN,
     chatRetain: number = DEFAULT_FEED_CHAT_RETAIN,
@@ -355,6 +361,7 @@ export class MergedActivityFeed {
     const kept = removingChat(this.buffer, commentIds, authors);
     if (kept.length === this.buffer.length) return false;
     this.buffer.splice(0, this.buffer.length, ...kept);
+    this.onMutation();
     return true;
   }
 
@@ -427,6 +434,7 @@ export class MergedActivityFeed {
   clear(): void {
     this.buffer.length = 0;
     this.recentSignatures.length = 0;
+    this.onMutation();
   }
 
   /**
@@ -444,6 +452,7 @@ export class MergedActivityFeed {
     const trimmed = trimmedByType(items, this.chatRetain, this.activityRetain);
     this.buffer.splice(0, this.buffer.length, ...trimmed);
     this.recentSignatures.length = 0;
+    this.onMutation();
   }
 
   private push(item: FeedItem, dedupeKey: string | null = null): void {
@@ -469,6 +478,7 @@ export class MergedActivityFeed {
       // Rebuild in place to keep the same `buffer` reference (items / history getters).
       this.buffer.splice(0, this.buffer.length, ...trimmed);
     }
+    this.onMutation();
   }
 }
 

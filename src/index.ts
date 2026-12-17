@@ -204,6 +204,10 @@ export {
   isReportableFeedItem,
   moderationIdentity,
   normalizedModerationNote,
+  effectiveTermsAccepted,
+  shouldPromptTerms,
+  isTermsRefusal,
+  defaultModerationTermsMode,
 } from './Moderation';
 export type {
   DefaultModerationDeps,

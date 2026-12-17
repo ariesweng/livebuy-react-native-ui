@@ -13,6 +13,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.22.0] - 2026-12-17
+
+> **view-model，minor，含 ⚠️ BREAKING（只影響對特定型別做窮舉或直接讀取的 host，見下）。** peer `livebuy-react-native` `^2.18.0` → `^2.19.0`
+> （`check-ui-package-versions.sh` 要求精確對齊）；條款模式需要 core `2.19.0`。BREAKING 只涉型別，不移除 API、不改簽章，故依先例判 minor、不升 major。
+> **驗證範圍**：來源 change 經獨立驗收（`tsc --noEmit`、`npx jest`）。**未經模擬器與真機實測。**
+
+### ⚠️ BREAKING
+
+- **`LBModerationPendingAction` 新增 `'enterChat'`，`LBModerationState` 的 `termsConsent.target` 改為可選**（`comment-moderation-adjustments-rn-template`）：
+  `target` 只有 `pending: 'enterChat'`（提前條款）時為 `undefined`。host 若自行對這兩個型別做窮舉（例如 `switch (pending)` 沒有 default）或直接讀 `state.target`
+  當作必有，需要補 `'enterChat'` 分支並處理 `undefined`。只經 `DefaultModeration` 動作方法、或只用 reference-ui／drop-in 容器的 host 不受影響
+  （reference-ui 只比對 `termsConsent` 型別，TypeScript 編譯相容）。
+
+### ⚠️ 升級後行為差異
+
+- **條款同意提前**：商家啟用留言檢舉與封鎖、使用者尚未同意、且 `moderationTermsMode` 為 `sdkManaged` 時，**第一次看到聊天室留言就會彈出條款同意**
+  （之前是第一次按檢舉／封鎖才彈）。只有使用者明確按「暫不同意」才算本 session 拒絕、不再彈；沒有聊天留言時不彈；
+  裝置同意紀錄（非同步）尚未讀完前不提前提示，讀完為未同意才補彈。**host 若已在註冊時取得使用者同意、不想再被 SDK 問一次，需在每次 `configure` 帶
+  `moderationTermsMode: 'hostManaged'`，並自負合規責任。** `hostManaged` 時完全不進條款流程、視為已同意。
+
+### Changed
+
+- **檢舉成功後立刻從檢舉者畫面隱藏該則留言**（`comment-moderation-adjustments-rn-template`）：記錄已檢舉的留言 id，直播 push、回放重建、還原快照三處都過濾；
+  只影響被檢舉的那一則（封鎖仍是清掉該作者全部留言）。換片重置流程時一併清掉。
+- 新匯出純函式 `effectiveTermsAccepted`、`shouldPromptTerms`、`isTermsRefusal`、`defaultModerationTermsMode`；`attachPlayerTemplate` 多選用 option `moderationTermsModeProvider`。
+
 ## [1.21.0] - 2026-12-16
 
 > **view-model，minor，無 BREAKING（只新增公開 API）。** peer `livebuy-react-native` `^2.17.0` → `^2.18.0`（`check-ui-package-versions.sh` 要求精確對齊）。

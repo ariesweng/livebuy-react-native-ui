@@ -23,7 +23,7 @@ import { LBURLOpenPolicy } from 'livebuy-react-native/src/LBURLOpenPolicy';
 import { parseModerationConfig } from 'livebuy-react-native/src/SDKConfig';
 import { ConfigMerger } from './ConfigMerger';
 import type { LBUIOptions } from './LBUIOptions';
-import { ActivityTier, MergedActivityFeed, PRODUCT_PUSH_COLOR, type FeedItem } from './ActivityFeed';
+import { ActivityTier, MergedActivityFeed, PRODUCT_PUSH_COLOR, removingChat, type FeedItem } from './ActivityFeed';
 import { VideoFeedSnapshotCache } from './VideoFeedSnapshotCache';
 import {
   DefaultModeration,
@@ -1265,6 +1265,8 @@ export class DefaultPlayerTemplate {
     isOwnAuthor?: (author: string | undefined) => boolean;
     /** comment-moderation-own-comment-rn-template — 非同步探測，預設 core `LivebuySDK.isOwnAuthorKey`；測試注入 fake。 */
     ownAuthorProbe?: OwnAuthorProbe;
+    /** comment-moderation-adjustments-rn-template — 讀「當下」條款模式；預設 core `LivebuySDK.getModerationTermsMode()`（每次決定時才讀）。 */
+    moderationTermsModeProvider?: () => 'sdkManaged' | 'hostManaged';
   }) {
     this.effectiveConfig = new EffectiveConfig(params.sdkConfig, params.hostOptions);
     this.onDismiss = params.onDismiss;
@@ -1322,6 +1324,7 @@ export class DefaultPlayerTemplate {
     moderationConfigProvider?: () => LBModerationConfig | undefined;
     isOwnAuthor?: (author: string | undefined) => boolean;
     ownAuthorProbe?: OwnAuthorProbe;
+    moderationTermsModeProvider?: () => 'sdkManaged' | 'hostManaged';
   }): DefaultModeration {
     const moderation = new DefaultModeration({
       service: params.moderationService,
@@ -1329,7 +1332,12 @@ export class DefaultPlayerTemplate {
       configProvider: params.moderationConfigProvider ?? (() => this.moderationConfig),
       isOwnAuthor: params.isOwnAuthor,
       ownAuthorProbe: params.ownAuthorProbe,
+      termsModeProvider: params.moderationTermsModeProvider,
     });
+    moderation.hasChatProvider = () => this.feed.history.some((item) => item.kind === 'chat');
+    // 第一次看到聊天室留言 → 提前條款（comment-moderation-adjustments-rn-template）。直播 push、回放揭露、還原快照、
+    // `clear` 都經 feed 變動，一處涵蓋。
+    this.feed.onMutation = () => moderation.evaluateEntryPrompt();
     moderation.videoIdProvider = () => this.currentVideoIdValue ?? '';
     moderation.shopIdProvider = () => this.currentChannelShopId;
     moderation.removeFromFeed = (authors, commentIds) => {
@@ -1732,7 +1740,7 @@ export class DefaultPlayerTemplate {
   /** 取 {@link replayChatRow} 角色，把單筆回放留言 append 進 {@link feed}（不通知）。 */
   private appendReplayComment(comment: LBReplayChatComment): void {
     // sdk-comment-moderation-rn-template：本 session 已封鎖的作者不再被回放重建帶回來。
-    if (this.moderation.isAuthorBlocked(comment.author)) return;
+    if (this.moderation.isAuthorBlocked(comment.author) || this.moderation.isCommentReported(comment.id)) return;
     const ident = moderationIdentity(comment.kind, comment.id, comment.author);
     const { isHost, replyText, isAI } = replayChatRow(comment);
     // chat-composed-text-rn-template — 顯示文字 / 暱稱改用原生組好的 composed_*（缺時退回 text / name）。
@@ -1853,7 +1861,7 @@ export class DefaultPlayerTemplate {
           // 一般用戶 / 訪客留言 → chat row 帶暱稱，isHost=false，不去重。
           // sdk-comment-moderation-rn-template：帶 commentId / author 供長按檢舉 / 封鎖；已封鎖作者直接略過
           // （不 append、不通知）。
-          if (this.moderation.isAuthorBlocked(opts?.author)) return;
+          if (this.moderation.isAuthorBlocked(opts?.author) || this.moderation.isCommentReported(opts?.id)) return;
           const ident = moderationIdentity('comment', opts?.id, opts?.author);
           this.feed.appendChat(text, opts?.name, false, undefined, false, ident.commentId, ident.author);
           this.moderation.observeAuthor(ident.author);
@@ -2671,9 +2679,10 @@ export class DefaultPlayerTemplate {
       let changed = false;
       const feedSnapshot = this.feedSnapshotCache.snapshot(videoId);
       if (feedSnapshot != null) {
-        this.feed.restore(feedSnapshot.history);
-        // 快取快照可能含之後才被封鎖的作者（sdk-comment-moderation-rn-template）。
-        this.feed.removeChat(new Set(), this.moderation.blockedAmong(this.feed.history.map(authorOf)));
+        // 快取快照可能含之後才被封鎖的作者 / 已檢舉成功的留言：先過濾再還原，避免對將被濾掉的列誤判提前條款
+        // （sdk-comment-moderation-rn-template / comment-moderation-adjustments-rn-template）。
+        const blocked = this.moderation.blockedAmong(feedSnapshot.history.map(authorOf));
+        this.feed.restore(removingChat(feedSnapshot.history, this.moderation.reportedIds, blocked));
         this.moderation.observeAuthors(this.feed.history.map(authorOf));
         this._seenPushIds = new Set(feedSnapshot.seenPushIds);
         this.hasIngestedBacklog = true;

@@ -323,6 +323,11 @@ export interface AttachPlayerTemplateOptions {
   isOwnAuthor?: (author: string | undefined) => boolean;
   ownAuthorProbe?: OwnAuthorProbe;
   /**
+   * comment-moderation-adjustments-rn-template — 條款模式的讀取縫。template 自己已預設每次決定時讀 core
+   * `LivebuySDK.getModerationTermsMode()`；這個欄位是 host / 測試覆寫用的純轉送。
+   */
+  moderationTermsModeProvider?: () => 'sdkManaged' | 'hostManaged';
+  /**
    * product-sheet-stack-template / view-cart-event-rn-template — cart CTA
    * 「開啟購物車」passthrough. The template does NOT own the checkout page; the
    * host wires this to the player ref's `requestViewCart(productId)` (emit
@@ -976,6 +981,7 @@ export function attachPlayerTemplate(
       moderationConfigProvider: options.moderationConfigProvider,
       isOwnAuthor: options.isOwnAuthor,
       ownAuthorProbe: options.ownAuthorProbe,
+      moderationTermsModeProvider: options.moderationTermsModeProvider,
       onOpenCart: options.onOpenCart,
       loadVideo: options.loadVideo,
       requestTogglePlayPause: options.requestTogglePlayPause,

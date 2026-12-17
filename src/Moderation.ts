@@ -1,4 +1,10 @@
-import type { LBBlockResult, LBBlockedUser, LBModerationConfig, LBModerationReportReason } from 'livebuy-react-native';
+import type {
+  LBBlockResult,
+  LBBlockedUser,
+  LBModerationConfig,
+  LBModerationReportReason,
+  LBModerationTermsMode,
+} from 'livebuy-react-native';
 import type { ChatFeedItem, FeedItem } from './ActivityFeed';
 
 // MARK: - 留言檢舉與封鎖（view-model 層，sdk-comment-moderation-rn-template，parity iOS
@@ -26,8 +32,11 @@ export interface LBModerationTarget {
   readonly text: string;
 }
 
-/** 條款同意通過後要接續的動作。 */
-export type LBModerationPendingAction = 'report' | 'block';
+/**
+ * 條款同意通過後要接續的動作。`enterChat` = 第一次看到聊天室留言時的提前條款（comment-moderation-adjustments-rn-template），
+ * 沒有待續動作（同意後回 `idle`）。
+ */
+export type LBModerationPendingAction = 'report' | 'block' | 'enterChat';
 
 /** 封鎖名單畫面狀態。 */
 export type LBBlockListState =
@@ -38,14 +47,16 @@ export type LBBlockListState =
 
 /**
  * 檢舉 / 封鎖流程狀態機（`idle → chatAction → [termsConsent] → reportReason → submitting → idle`；
- * `chatAction → [termsConsent] → submitting(block) → idle`；`blockList(...)`）。
+ * `chatAction → [termsConsent] → submitting(block) → idle`；提前條款 `idle → termsConsent(enterChat) → idle`；
+ * `blockList(...)`）。
  */
 export type LBModerationState =
   | { readonly type: 'idle' }
   | { readonly type: 'chatAction'; readonly target: LBModerationTarget }
   | {
       readonly type: 'termsConsent';
-      readonly target: LBModerationTarget;
+      /** 只有 `pending === 'enterChat'` 時為 `undefined`（提前條款沒有目標留言）。 */
+      readonly target?: LBModerationTarget;
       readonly pending: LBModerationPendingAction;
     }
   | { readonly type: 'reportReason'; readonly target: LBModerationTarget }
@@ -108,6 +119,19 @@ export interface ModerationTermsCore {
 /** 預設 core provider：lazy-require 真實 `LivebuySDK`；取得失敗由 store 的 try/catch 降級。 */
 function defaultModerationTermsCore(): ModerationTermsCore {
   return require('livebuy-react-native').LivebuySDK;
+}
+
+/**
+ * 預設條款模式 provider：每次呼叫都讀 core `LivebuySDK.getModerationTermsMode()`（同步、JS 層儲存；不快取）。
+ * 取得失敗（jest / 無原生環境 / 舊 core）降級為 `sdkManaged`（維持改動前行為）。
+ */
+export function defaultModerationTermsMode(): LBModerationTermsMode {
+  try {
+    const mode = require('livebuy-react-native').LivebuySDK.getModerationTermsMode();
+    return mode === 'hostManaged' ? 'hostManaged' : 'sdkManaged';
+  } catch {
+    return 'sdkManaged';
+  }
 }
 
 function defaultTermsDiagnostic(message: string, error: unknown): void {
@@ -182,6 +206,8 @@ export type LBModerationEvent =
   | { readonly type: 'chooseBlock' }
   | { readonly type: 'acceptTerms' }
   | { readonly type: 'declineTerms' }
+  /** 第一次看到聊天室留言：提前彈條款（是否該彈由 {@link shouldPromptTerms} 決定）。 */
+  | { readonly type: 'promptTermsOnEnter' }
   | { readonly type: 'beginReport' }
   | { readonly type: 'finish' }
   | { readonly type: 'cancel' }
@@ -224,6 +250,7 @@ export function reduceModeration(
 function reduceIdle(state: LBModerationState, event: LBModerationEvent): LBModerationState {
   if (event.type === 'openActions') return { type: 'chatAction', target: event.target };
   if (event.type === 'openBlockList') return { type: 'blockList', list: { type: 'loading' } };
+  if (event.type === 'promptTermsOnEnter') return { type: 'termsConsent', pending: 'enterChat' };
   return state;
 }
 
@@ -253,9 +280,59 @@ function reduceTerms(
 ): LBModerationState {
   if (event.type === 'declineTerms' || event.type === 'cancel') return IDLE;
   if (event.type !== 'acceptTerms') return state;
+  return resumeAfterTerms(state);
+}
+
+/**
+ * PURE：條款同意後接續的狀態。`enterChat` 回 `idle`（沒有待續動作）；`report` / `block` 缺 target（不應發生）時維持原狀態。
+ */
+function resumeAfterTerms(state: Extract<LBModerationState, { type: 'termsConsent' }>): LBModerationState {
+  const target = state.target;
+  if (state.pending === 'enterChat') return IDLE;
+  if (target === undefined) return state;
   return state.pending === 'report'
-    ? { type: 'reportReason', target: state.target }
-    : { type: 'submitting', target: state.target, action: 'block' };
+    ? { type: 'reportReason', target }
+    : { type: 'submitting', target, action: 'block' };
+}
+
+/**
+ * PURE：「條款已滿足」的有效判定——host 自己處理條款（`hostManaged`）視為已滿足，否則看裝置紀錄。
+ * 所有可能進入 `termsConsent` 的路徑都經它（parity iOS `effectiveTermsAccepted` / Android `termsRequirementMet`）。
+ */
+export function effectiveTermsAccepted(mode: LBModerationTermsMode, stored: boolean): boolean {
+  return mode === 'hostManaged' || stored;
+}
+
+/**
+ * PURE：是否該在「第一次看到聊天室留言」時提前彈條款。只有 `idle`（不打斷其他 sheet / 對話框）、商家啟用、尚未（有效）
+ * 同意、本 session 未拒絕過、feed 已有聊天列時為 true。
+ */
+export function shouldPromptTerms(
+  enabled: boolean,
+  termsAccepted: boolean,
+  declinedThisSession: boolean,
+  hasChat: boolean,
+  state: LBModerationState,
+): boolean {
+  if (state.type !== 'idle') return false;
+  return enabled && !termsAccepted && !declinedThisSession && hasChat;
+}
+
+/**
+ * PURE：這次狀態轉移是不是使用者對條款的「拒絕」——只有明確按「暫不同意」（`declineTerms`，含檢舉 / 封鎖流程中的暫不同意）
+ * 才算。同意、`cancel()` 關閉、換片 `reset()` 蓋掉都不算。
+ */
+export function isTermsRefusal(
+  state: LBModerationState,
+  event: LBModerationEvent,
+  next: LBModerationState,
+): boolean {
+  return state.type === 'termsConsent' && next.type === 'idle' && event.type === 'declineTerms';
+}
+
+/** PURE：`termsConsent(enterChat)` 被 `cancel()` 關閉（當次跳過再判定，避免連彈）。 */
+function closesEntryPrompt(state: LBModerationState, event: LBModerationEvent): boolean {
+  return state.type === 'termsConsent' && state.pending === 'enterChat' && event.type === 'cancel';
 }
 
 function reduceBlockList(
@@ -473,6 +550,11 @@ export interface DefaultModerationDeps {
   isOwnAuthor?: (author: string | undefined) => boolean;
   /** 非同步探測，預設 core `LivebuySDK.isOwnAuthorKey`；結果進 {@link OwnAuthorCache}。測試注入 fake。 */
   ownAuthorProbe?: OwnAuthorProbe;
+  /**
+   * 讀「當下」的條款模式（comment-moderation-adjustments-rn-template）。預設 {@link defaultModerationTermsMode}
+   * （`LivebuySDK.getModerationTermsMode()`）；**每次決定時才讀**，不在建構時快取（host 可能重呼 `configure`）。
+   */
+  termsModeProvider?: () => LBModerationTermsMode;
 }
 
 /**
@@ -491,6 +573,8 @@ export class DefaultModeration {
   videoIdProvider: () => string = () => '';
   /** @internal 目前頻道所屬商家 id（template 的 `handleChannelShopId`）。 */
   shopIdProvider: () => string = () => '';
+  /** @internal feed 內是否已有聊天列（template 接線；活動列不算）。預設 `false`。 */
+  hasChatProvider: () => boolean = () => false;
 
   private readonly service: ModerationService;
   private readonly termsStore: ModerationTermsStore;
@@ -499,7 +583,14 @@ export class DefaultModeration {
   private readonly ownAuthors: OwnAuthorCache;
   /** 只有走預設判斷（讀快取）或明確注入 probe 時才探測。 */
   private readonly probesOwnAuthors: boolean;
+  private readonly termsModeProvider: () => LBModerationTermsMode;
   private termsAccepted = false;
+  /** 條款同意紀錄是非同步 store 且尚未回來：此期間不提前提示（避免對已同意的使用者誤彈）。 */
+  private termsLoading = false;
+  /** 本 session（本實例）使用者是否明確按過「暫不同意」；不持久化。 */
+  private declinedTermsThisSession = false;
+  /** 本 session 已檢舉成功的 commentId，供直播回聲 / 回放重建 / 還原快照過濾。 */
+  private readonly reportedCommentIds = new Set<string>();
   /** 本 session 已封鎖的作者鍵（blockId → authors），供換片還原快照 / 回放重建 / 即時 push 過濾。 */
   private readonly blockedAuthorsByBlockId = new Map<string, Set<string>>();
 
@@ -507,6 +598,7 @@ export class DefaultModeration {
     this.service = deps.service ?? defaultModerationService;
     this.termsStore = deps.termsStore ?? new NativeModerationTermsStore();
     this.configProvider = deps.configProvider ?? (() => undefined);
+    this.termsModeProvider = deps.termsModeProvider ?? defaultModerationTermsMode;
     this.ownAuthors = new OwnAuthorCache(deps.ownAuthorProbe ?? defaultOwnAuthorProbe, () => this.onMutation());
     this.isOwnAuthor = deps.isOwnAuthor ?? ((author) => this.ownAuthors.isOwn(author));
     this.probesOwnAuthors = deps.isOwnAuthor === undefined || deps.ownAuthorProbe !== undefined;
@@ -548,8 +640,9 @@ export class DefaultModeration {
     return this.configProvider()?.reportReasons ?? [];
   }
 
+  /** 條款是否已滿足（`hostManaged` 或裝置已同意）；模式每次呼叫時才讀。 */
   get hasAcceptedTerms(): boolean {
-    return this.termsAccepted;
+    return effectiveTermsAccepted(this.termsModeProvider(), this.termsAccepted);
   }
 
   /**
@@ -600,6 +693,17 @@ export class DefaultModeration {
     this.apply({ type: 'openActions', target });
   }
 
+  /**
+   * 第一次看到聊天室留言時由 template 呼叫（feed 變動、回到 `idle` 都會再判定）：商家啟用、條款尚未滿足
+   * （含 `hostManaged`）、本 session 未拒絕過時，進 `termsConsent(enterChat)`。非 `idle` 時不打斷。@internal
+   */
+  evaluateEntryPrompt(): void {
+    if (this._state.type !== 'idle' || this.declinedTermsThisSession || this.termsLoading) return;
+    if (!this.isModerationEnabled || this.hasAcceptedTerms) return;
+    const prompt = shouldPromptTerms(true, false, false, this.hasChatProvider(), this._state);
+    if (prompt) this.apply({ type: 'promptTermsOnEnter' });
+  }
+
   /** 選「檢舉」：首次需先條款同意，之後進理由畫面。 */
   chooseReport(): void {
     this.apply({ type: 'chooseReport' });
@@ -611,7 +715,7 @@ export class DefaultModeration {
     await this.runBlockIfSubmitting();
   }
 
-  /** 條款「同意」：寫入裝置紀錄並接續原動作（檢舉 → 理由畫面；封鎖 → 呼叫 core）。 */
+  /** 條款「同意」：寫入裝置紀錄並接續原動作（檢舉 → 理由畫面；封鎖 → 呼叫 core；提前條款 → 回 `idle`）。 */
   async acceptTerms(): Promise<void> {
     if (this._state.type !== 'termsConsent') return;
     this.markTermsAccepted();
@@ -619,7 +723,7 @@ export class DefaultModeration {
     await this.runBlockIfSubmitting();
   }
 
-  /** 條款「不同意」：取消原動作（不寫紀錄）。 */
+  /** 條款「不同意」：取消原動作（不寫紀錄）；本 session 內不再提前詢問。 */
   declineTerms(): void {
     this.apply({ type: 'declineTerms' });
   }
@@ -637,6 +741,7 @@ export class DefaultModeration {
         reason,
         ...(trimmedNote !== undefined ? { note: trimmedNote } : {}),
       });
+      this.hideReportedComment(state.target.commentId);
       this.finish({ type: 'reported' });
     } catch (e) {
       this.finish(moderationOutcomeForError(e));
@@ -652,6 +757,12 @@ export class DefaultModeration {
     if (this._lastOutcome === null) return;
     this._lastOutcome = null;
     this.onMutation();
+  }
+
+  /** 檢舉成功：記下 id 並從畫面移除該則（只動聊天列；冪等）。送出中換片仍要記，之後還原快照才濾得掉。 */
+  private hideReportedComment(commentId: string): void {
+    this.reportedCommentIds.add(commentId);
+    this.removeFromFeed(new Set(), new Set([commentId]));
   }
 
   private async runBlockIfSubmitting(): Promise<void> {
@@ -720,6 +831,16 @@ export class DefaultModeration {
     return false;
   }
 
+  /** 留言是否已被本 session 檢舉成功（直播回聲 / 回放重建 / 還原快照過濾用）。@internal */
+  isCommentReported(commentId: string | undefined | null): boolean {
+    return typeof commentId === 'string' && this.reportedCommentIds.has(commentId);
+  }
+
+  /** 本 session 已檢舉的留言 id（還原快照前過濾用）。@internal */
+  get reportedIds(): ReadonlySet<string> {
+    return this.reportedCommentIds;
+  }
+
   /** 把一組作者中「本 session 已封鎖」的挑出來（還原快照後清畫面用）。@internal */
   blockedAmong(authors: Iterable<string | undefined>): Set<string> {
     const out = new Set<string>();
@@ -741,10 +862,15 @@ export class DefaultModeration {
   // MARK: Private
 
   private apply(event: LBModerationEvent): void {
-    const next = reduceModeration(this._state, event, this.termsAccepted);
-    if (next === this._state) return;
+    const prev = this._state;
+    const next = reduceModeration(prev, event, this.hasAcceptedTerms);
+    if (next === prev) return;
+    if (isTermsRefusal(prev, event, next)) this.declinedTermsThisSession = true;
+    // `cancel()` 關閉提前條款：只收起對話框，當次不重判（避免連彈），等下一次 feed 變動再判定。
+    const skipReevaluate = closesEntryPrompt(prev, event);
     this._state = next;
     this.onMutation();
+    if (next.type === 'idle' && !skipReevaluate) this.evaluateEntryPrompt();
   }
 
   /** 送出結束：只有仍在 `submitting`（沒被換片 reset 掉）才回報結果並回 idle。 */
@@ -771,15 +897,22 @@ export class DefaultModeration {
       this.termsAccepted = value;
       return;
     }
+    this.termsLoading = true;
     value.then(
-      (accepted) => {
-        if (accepted && !this.termsAccepted) {
-          this.termsAccepted = true;
-          this.onMutation();
-        }
-      },
-      () => {},
+      (accepted) => this.settleTermsLoad(accepted === true),
+      () => this.settleTermsLoad(false),
     );
+  }
+
+  /** 非同步同意紀錄回來：已同意 → 補上並通知；未同意 → 補判定提前條款（載入期間被略過的 feed 變動）。 */
+  private settleTermsLoad(accepted: boolean): void {
+    this.termsLoading = false;
+    if (accepted && !this.termsAccepted) {
+      this.termsAccepted = true;
+      this.onMutation();
+      return;
+    }
+    this.evaluateEntryPrompt();
   }
 
   /** 先記在記憶體（流程不被持久化卡住），再寫 store；寫入失敗只吞掉。 */
