@@ -1334,10 +1334,8 @@ export class DefaultPlayerTemplate {
       ownAuthorProbe: params.ownAuthorProbe,
       termsModeProvider: params.moderationTermsModeProvider,
     });
-    moderation.hasChatProvider = () => this.feed.history.some((item) => item.kind === 'chat');
-    // 第一次看到聊天室留言 → 提前條款（comment-moderation-adjustments-rn-template）。直播 push、回放揭露、還原快照、
-    // `clear` 都經 feed 變動，一處涵蓋。
-    this.feed.onMutation = () => moderation.evaluateEntryPrompt();
+    // 進入主播放 → 提前條款（comment-moderation-entry-trigger-rn-template）：由 `handlePlayerStateChange` 餵標準化播放狀態，
+    // 不再依賴聊天列 / feed 變動。
     moderation.videoIdProvider = () => this.currentVideoIdValue ?? '';
     moderation.shopIdProvider = () => this.currentChannelShopId;
     moderation.removeFromFeed = (authors, commentIds) => {
@@ -1383,6 +1381,8 @@ export class DefaultPlayerTemplate {
     // host calls it on channel load, right after this state callback) can derive
     // `upcoming`. Parity with the Android / Flutter cached `lastState`.
     this.lastState = state;
+    // comment-moderation-entry-trigger-rn-template — 進入主播放（`playing`）才判定提前條款；片頭 / 預告 / 載入中不彈。
+    this.moderation.handlePlayerState(state);
     let changed = this.errorState.handleStateChange(state);
     if (this.startScreen.handleStateChange(state)) changed = true;
     // suppress-product-overlay-during-intro-rn-template — the StartScreen phase

@@ -389,6 +389,15 @@ export interface AttachPlayerTemplateOptions {
    * behaves exactly as before this change (no async branch at all).
    */
   queryIsMuted?: () => Promise<boolean>;
+  /**
+   * comment-moderation-entry-trigger-rn-template — 掛上 template 當下播放器「最近一次收到的標準化播放狀態」
+   * （`playing` / `loading` / `startScreenPlaying` / `awaitingLive` …）。RN 的 template 可能晚於播放器開始播放才掛上
+   * （`sdkConfig` 非同步解出、attachment 重建），錯過第一次 `playing` 通知；RN core 沒有同步讀取播放狀態的 API，
+   * 所以由 host／容器在 attach 時帶入最近一次狀態。提供時，`attachPlayerTemplate` 在訂閱 `registerListener` 之後
+   * 補送一次 `template.handlePlayerStateChange(initialPlayerState)`（與正常通知走同一入口、同一守門，不會重複彈）。
+   * 省略 → 行為與先前完全相同。
+   */
+  initialPlayerState?: string;
   /** Test seam: provide a prebuilt template instead of constructing one. */
   template?: DefaultPlayerTemplate;
   /**
@@ -1035,6 +1044,8 @@ export function attachPlayerTemplate(
 
   const subscribe = options.registerListener ?? defaultRegisterListener;
   const unsubscribe = subscribe((event) => routeEvent(template, event));
+  // 補送掛上之前已發生的播放狀態（見 `initialPlayerState`）；晚於 `playing` 才掛上時，提前條款仍能在此判定。
+  if (options.initialPlayerState !== undefined) template.handlePlayerStateChange(options.initialPlayerState);
 
   const attachment: PlayerTemplateAttachment = {
     template,

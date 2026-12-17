@@ -206,6 +206,7 @@ export {
   normalizedModerationNote,
   effectiveTermsAccepted,
   shouldPromptTerms,
+  nextEnteredMainPlayback,
   isTermsRefusal,
   defaultModerationTermsMode,
 } from './Moderation';

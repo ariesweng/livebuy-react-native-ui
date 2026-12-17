@@ -13,6 +13,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.23.0] - 2026-12-17
+
+> **view-model，minor，無型別 BREAKING，但有 ⚠️ 升級後行為差異。** peer `livebuy-react-native` 維持 `^2.19.0`（**core 本輪沒有新版**，`check-ui-package-versions.sh` 對齊不變）；
+> 原生依賴不變（Android `4.36.0`、iOS podspec `~> 4.36`），本版變更只在 JS 層。請與 `livebuy-react-native-reference-ui` `1.23.0` 一起升。
+> **驗證範圍**：來源 change 經獨立驗收（`tsc --noEmit`、`npx jest`）。**未經模擬器與真機實測**；未驗證真機上 template 掛載時序與 `playing` 通知的實際順序。
+
+### ⚠️ 升級後行為差異
+
+- **條款同意改為「進入主播放時」跳出**（`comment-moderation-entry-trigger-rn-template`）：商家啟用留言檢舉與封鎖、使用者尚未同意、`moderationTermsMode` 為 `sdkManaged`、
+  且本次播放 session 未明確拒絕時，**播放狀態第一次進入 `playing`（每一次 `playing` 通知都判定）就會彈出條款同意**，取代 1.22.0 的「第一次看到聊天室留言」；不再依賴聊天列。
+  片頭（`startScreenPlaying`）與直播預告倒數（`awaitingLive`）不跳。同意／拒絕語意不變：**拒絕後每次開新播放器會再問**，同一播放器內換片不重問；已同意不再問；
+  保險攔截（第一次按檢舉／封鎖前）與 `hostManaged` 行為不變。與非同步同意紀錄載入並存：載入期間不提前提示，載入完成後補判定。
+  host 若已取得使用者同意、不想被問，仍需每次 `configure` 帶 `moderationTermsMode: 'hostManaged'` 並自負合規責任。
+- **匯出函式 `shouldPromptTerms` 第 4 個參數 `hasChat` 改名 `enteredMainPlayback`**：型別同為 `boolean`、TypeScript 編譯相容，但**語意改變**（從「是否有聊天列」變成「是否已進入主播放」）。
+  只影響直接呼叫此匯出函式的 host；只用 drop-in 容器或 reference-ui 的 host 不受影響。
+
+### Added
+
+- `attachPlayerTemplate` 新增選用 option `initialPlayerState`：template 掛上時補送一次當前播放狀態（由 reference-ui 容器帶入，見 `livebuy-react-native-reference-ui 1.23.0`）。新匯出 `nextEnteredMainPlayback`。
+
 ## [1.22.0] - 2026-12-17
 
 > **view-model，minor，含 ⚠️ BREAKING（只影響對特定型別做窮舉或直接讀取的 host，見下）。** peer `livebuy-react-native` `^2.18.0` → `^2.19.0`

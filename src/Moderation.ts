@@ -33,8 +33,8 @@ export interface LBModerationTarget {
 }
 
 /**
- * 條款同意通過後要接續的動作。`enterChat` = 第一次看到聊天室留言時的提前條款（comment-moderation-adjustments-rn-template），
- * 沒有待續動作（同意後回 `idle`）。
+ * 條款同意通過後要接續的動作。`enterChat` = 進入主播放時的提前條款（comment-moderation-adjustments-rn-template 引入、
+ * comment-moderation-entry-trigger-rn-template 改為進場觸發；值保留原名，語意為「進場」），沒有待續動作（同意後回 `idle`）。
  */
 export type LBModerationPendingAction = 'report' | 'block' | 'enterChat';
 
@@ -206,7 +206,7 @@ export type LBModerationEvent =
   | { readonly type: 'chooseBlock' }
   | { readonly type: 'acceptTerms' }
   | { readonly type: 'declineTerms' }
-  /** 第一次看到聊天室留言：提前彈條款（是否該彈由 {@link shouldPromptTerms} 決定）。 */
+  /** 進入主播放：提前彈條款（是否該彈由 {@link shouldPromptTerms} 決定）。 */
   | { readonly type: 'promptTermsOnEnter' }
   | { readonly type: 'beginReport' }
   | { readonly type: 'finish' }
@@ -304,18 +304,35 @@ export function effectiveTermsAccepted(mode: LBModerationTermsMode, stored: bool
 }
 
 /**
- * PURE：是否該在「第一次看到聊天室留言」時提前彈條款。只有 `idle`（不打斷其他 sheet / 對話框）、商家啟用、尚未（有效）
- * 同意、本 session 未拒絕過、feed 已有聊天列時為 true。
+ * PURE：是否該在「進入主播放」時提前彈條款。只有 `idle`（不打斷其他 sheet / 對話框）、商家啟用、尚未（有效）
+ * 同意、本 session 未拒絕過、已進入主播放（片頭、預告倒數、載入中不算）時為 true。
  */
 export function shouldPromptTerms(
   enabled: boolean,
   termsAccepted: boolean,
   declinedThisSession: boolean,
-  hasChat: boolean,
+  enteredMainPlayback: boolean,
   state: LBModerationState,
 ): boolean {
   if (state.type !== 'idle') return false;
-  return enabled && !termsAccepted && !declinedThisSession && hasChat;
+  return enabled && !termsAccepted && !declinedThisSession && enteredMainPlayback;
+}
+
+/**
+ * PURE：由標準化播放狀態推導「是否已進入主播放」。`playing` 為真；`loading` / `startScreenPlaying`（片頭）/
+ * `awaitingLive`（直播預告倒數）為假；其他（`buffering` / `paused` / `ended` / `error` 等）維持原值。
+ */
+export function nextEnteredMainPlayback(current: boolean, canonicalState: string): boolean {
+  switch (canonicalState) {
+    case 'playing':
+      return true;
+    case 'loading':
+    case 'startScreenPlaying':
+    case 'awaitingLive':
+      return false;
+    default:
+      return current;
+  }
 }
 
 /**
@@ -573,8 +590,6 @@ export class DefaultModeration {
   videoIdProvider: () => string = () => '';
   /** @internal 目前頻道所屬商家 id（template 的 `handleChannelShopId`）。 */
   shopIdProvider: () => string = () => '';
-  /** @internal feed 內是否已有聊天列（template 接線；活動列不算）。預設 `false`。 */
-  hasChatProvider: () => boolean = () => false;
 
   private readonly service: ModerationService;
   private readonly termsStore: ModerationTermsStore;
@@ -589,6 +604,8 @@ export class DefaultModeration {
   private termsLoading = false;
   /** 本 session（本實例）使用者是否明確按過「暫不同意」；不持久化。 */
   private declinedTermsThisSession = false;
+  /** 是否已進入主播放（由 template 餵入的標準化播放狀態推導；片頭 / 預告 / 載入中為 false）。 */
+  private enteredMainPlayback = false;
   /** 本 session 已檢舉成功的 commentId，供直播回聲 / 回放重建 / 還原快照過濾。 */
   private readonly reportedCommentIds = new Set<string>();
   /** 本 session 已封鎖的作者鍵（blockId → authors），供換片還原快照 / 回放重建 / 即時 push 過濾。 */
@@ -693,14 +710,27 @@ export class DefaultModeration {
     this.apply({ type: 'openActions', target });
   }
 
+  /** 目前是否已進入主播放（唯讀；供測試與 template 判斷）。@internal */
+  get hasEnteredMainPlayback(): boolean {
+    return this.enteredMainPlayback;
+  }
+
   /**
-   * 第一次看到聊天室留言時由 template 呼叫（feed 變動、回到 `idle` 都會再判定）：商家啟用、條款尚未滿足
-   * （含 `hostManaged`）、本 session 未拒絕過時，進 `termsConsent(enterChat)`。非 `idle` 時不打斷。@internal
+   * template 收到標準化播放狀態通知時呼叫：更新「是否已進入主播放」，並在每一次 `playing` 通知時判定提前條款。@internal
+   */
+  handlePlayerState(canonicalState: string): void {
+    this.enteredMainPlayback = nextEnteredMainPlayback(this.enteredMainPlayback, canonicalState);
+    if (canonicalState === 'playing') this.evaluateEntryPrompt();
+  }
+
+  /**
+   * 進入主播放時由 {@link handlePlayerState} 呼叫（回到 `idle`、非同步同意紀錄載入完成也會再判定）：商家啟用、條款
+   * 尚未滿足（含 `hostManaged`）、本 session 未拒絕過、已進入主播放時，進 `termsConsent(enterChat)`。非 `idle` 時不打斷。@internal
    */
   evaluateEntryPrompt(): void {
     if (this._state.type !== 'idle' || this.declinedTermsThisSession || this.termsLoading) return;
     if (!this.isModerationEnabled || this.hasAcceptedTerms) return;
-    const prompt = shouldPromptTerms(true, false, false, this.hasChatProvider(), this._state);
+    const prompt = shouldPromptTerms(true, false, false, this.enteredMainPlayback, this._state);
     if (prompt) this.apply({ type: 'promptTermsOnEnter' });
   }
 
@@ -853,6 +883,7 @@ export class DefaultModeration {
    * `notify = false` 供 template `clear()` 使用——它本身固定只發一次 coalesced 通知。@internal
    */
   reset(notify = true): void {
+    this.enteredMainPlayback = false; // 任何換片都清（在「已 idle 且無 outcome」的提早返回之前）
     if (this._state.type === 'idle' && this._lastOutcome === null) return;
     this._state = IDLE;
     this._lastOutcome = null;
@@ -866,7 +897,7 @@ export class DefaultModeration {
     const next = reduceModeration(prev, event, this.hasAcceptedTerms);
     if (next === prev) return;
     if (isTermsRefusal(prev, event, next)) this.declinedTermsThisSession = true;
-    // `cancel()` 關閉提前條款：只收起對話框，當次不重判（避免連彈），等下一次 feed 變動再判定。
+    // `cancel()` 關閉提前條款：只收起對話框，當次不重判（避免連彈），等下一次 `playing` 通知再判定。
     const skipReevaluate = closesEntryPrompt(prev, event);
     this._state = next;
     this.onMutation();

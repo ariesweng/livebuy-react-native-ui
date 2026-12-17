@@ -273,8 +273,8 @@ export class MergedActivityFeed {
   private readonly recentSignatures: string[] = [];
 
   /**
-   * @internal 內容變動鉤子（append / removeChat 有移除 / clear / restore 之後呼叫）。template 用它在「聊天列進入 feed」
-   * 時判定提前條款（comment-moderation-adjustments-rn-template，parity iOS `onMutation`）。預設 no-op。
+   * @internal 內容變動鉤子（append / removeChat 有移除 / clear / restore 之後呼叫）。預設 no-op。提前條款已改為進入主播放時
+   * 觸發（comment-moderation-entry-trigger-rn-template），template 不再接這個鉤子。
    */
   onMutation: () => void = () => {};
 
