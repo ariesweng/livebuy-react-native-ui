@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.25.1] - 2026-12-19
+
+> **view-model，patch，無 BREAKING。** peer `livebuy-react-native` `^2.21.0` → `^2.21.1`（`check-ui-package-versions.sh` 要求精確對齊）；
+> 本版沒有 ui 程式碼變更，隨 core `2.21.1`（原生依賴 `4.40.1`）與 reference-ui `1.25.1` 一起升。
+> **驗證範圍**：發版準備，未重跑 view-model 驗證；**未經模擬器與真機實測。**
+
 ## [1.25.0] - 2026-12-19
 
 > **view-model，minor，無 BREAKING。** peer `livebuy-react-native` `^2.20.0` → `^2.21.0`（`check-ui-package-versions.sh` 要求精確對齊）；
